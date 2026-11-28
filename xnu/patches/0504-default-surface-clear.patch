@@ -1,0 +1,19 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -305,6 +305,16 @@
+ 		fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
+ 	}
+ 	bzero((void *)fPixels, (size_t)fHeight * fRowBytes);
++	/* 0504: the default surface at 0xa0000000 keeps the bootloader's bytes.
++	 * CoreAnimation only repaints part of it, so the status-bar band showed
++	 * that stale content as noise. Clear it once, like the panel buffer. */
++	if (fSurface != NULL) {
++		uintptr_t va = fSurface->kernelAddress();
++
++		if (va != 0 && va != fPixels) {
++			bzero((void *)va, fSurface->allocSize);
++		}
++	}
+ 	fWorkLoop = IOWorkLoop::workLoop();
+ 	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
+ 		IOLog("SWEET FB: setup failed\n");
