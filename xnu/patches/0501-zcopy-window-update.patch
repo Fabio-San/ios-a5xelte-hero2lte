@@ -1,0 +1,12 @@
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -2152,6 +2152,9 @@
+ 	if (hg_rd(hfb_idma, 0xb74) != (uint32_t)pa) {
+ 		hg_wr(hfb_idma, 0x74, (uint32_t)pa);
+ 		hg_wr(hfb_idma, 0x1c, 1);
++		/* 0501: the zcopy path does not go through hvg_enter(): push the
++		 * window update here so DECON latches the new base before scanout. */
++		(void)hvg_window_update();
+ 	}
+ 	return true;
+ }
