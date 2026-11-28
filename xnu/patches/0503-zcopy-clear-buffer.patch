@@ -1,0 +1,17 @@
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -750,6 +750,14 @@
+ 		if (over != NULL && over->prepare() == kIOReturnSuccess) {
+ 			s->memory = over;
+ 			s->mapCache = kIOMapWriteCombineCache;
++			/* 0503: FB/FB2 keep the bootloader's pixels. CoreAnimation only
++			 * repaints part of the frame, so stale bytes show up as noise in
++			 * the status bar. Start every zcopy buffer from a clean image. */
++			uint8_t *zero = (uint8_t *)s->kernelAddress();
++
++			if (zero != NULL) {
++				bzero(zero, s->allocSize);
++			}
+ 			s->zcopy = true;
+ 			if (!sweet_surface_publish(s)) {
+ 				ret = kIOReturnNoResources;
