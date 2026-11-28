@@ -1,0 +1,40 @@
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -2146,8 +2146,37 @@
+ bool
+ herolte_gpu_present_physical(uint64_t pa, uint32_t w, uint32_t h)
+ {
++	static uint64_t zsnap;
++	const uint32_t *src;
++	uint32_t words, rows;
++
+ 	if (hfb_state != 1 || hvg_state != 1 || w != hvg_w || h != hvg_h) {
+ 		return false;
++	}
++	/* 0502: the zcopy path owns the flip, so the pixel snapshot belongs here. */
++	if (hg_snap_at != 0 && ++zsnap >= hg_snap_at && zsnap - hg_snap_at <= 600 &&
++	    ((zsnap - hg_snap_at) % 60) == 0) {
++		src = (const uint32_t *)phystokv(pa);
++		words = hvg_stride_px(w);
++		rows = h < 128 ? h : 128;
++		printf("HERO ZCOPY SNAP: n %llu pa %#llx %ux%u stride %u\n",
++		    (unsigned long long)zsnap, pa, w, h, words * 4);
++		for (uint32_t y = 0; y < rows; y += 2) {
++			const uint32_t *line = src + (uint64_t)y * words;
++			char buf[1408];
++			size_t used = 0;
++
++			for (uint32_t x = 0; x < 24; x++) {
++				used += (size_t)snprintf(buf + used, sizeof(buf) - used, " %08x", line[x]);
++			}
++			for (uint32_t x = w / 2 - 12; x < w / 2 + 12; x++) {
++				used += (size_t)snprintf(buf + used, sizeof(buf) - used, " %08x", line[x]);
++			}
++			for (uint32_t x = w - 24; x < w; x++) {
++				used += (size_t)snprintf(buf + used, sizeof(buf) - used, " %08x", line[x]);
++			}
++			printf("HERO ZCOPY SNAP row %u:%s\n", y, buf);
++		}
+ 	}
+ 	if (hg_rd(hfb_idma, 0xb74) != (uint32_t)pa) {
+ 		hg_wr(hfb_idma, 0x74, (uint32_t)pa);
