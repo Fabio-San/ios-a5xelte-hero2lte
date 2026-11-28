@@ -39,12 +39,13 @@
  	if (s == NULL || !s->init()) {
  		OSSafeReleaseNULL(s);
  		return NULL;
-@@ -735,6 +743,22 @@
+@@ -735,6 +743,23 @@
  	s->parentID = args->scalarInputCount > 0 ? (uint32_t)args->scalarInput[0] : 0;
  	ret = sweet_surface_layout(s, props);
  #if defined(ARM64_BOARD_CONFIG_HEROLTE)
 +	if (ret == kIOReturnSuccess && hero_zcopy && s->width == 720 && s->height == 1280 &&
-+	    s->bytesPerRow == 2880 && s->pixelFormat == 'BGRA' && s->planeCount == 0) {
++	    (s->bytesPerRow == 2880 || s->bytesPerRow == 3072) &&
++	    s->pixelFormat == 'BGRA' && s->planeCount == 0) {
 +		uint64_t zpa = (hero_zslot++ & 1) ? 0x91000000ULL : 0xe2a00000ULL;
 +		IOMemoryDescriptor *over = IOMemoryDescriptor::withPhysicalAddress(zpa, s->allocSize, kIODirectionInOut);
 +		if (over != NULL && over->prepare() == kIOReturnSuccess) {
@@ -62,7 +63,7 @@
  	/*
  	 * A surface over the client's own memory, page aligned (SpringBoard's
  	 * 1008x1792 RGhA picture): the surface IS those pages, wired, so what the
-@@ -782,7 +806,7 @@
+@@ -782,7 +807,7 @@
  			    wrapped ? "the surface is that memory" : "not wired, copied", why[0], why[1]);
  		}
  	}
@@ -77,7 +78,7 @@
  extern "C" int herolte_gpu_present_slot(uint32_t id, uint64_t first_pa);
  extern "C" int herolte_gpu_present_map(uint32_t id, const uint64_t *pages, unsigned n);
  extern "C" bool herolte_gpu_present_draw(int s, uint32_t off, uint32_t stride, uint32_t w, uint32_t h);
-+extern "C" bool herolte_gpu_present_physical(uint64_t pa, uint32_t w, uint32_t h);
++extern "C" bool herolte_gpu_present_physical(uint64_t pa, uint32_t w, uint32_t h, uint32_t stride);
  #define SWEET_FB_GPU_MAX_PAGES 2048     /* one 8 MiB GPU slot */
  /* Two panel buffers (herofb2): the Mali draws into the one not shown; the CPU writes only the first, shown first. */
  extern "C" bool herolte_fb_two_buffers(void);
@@ -89,7 +90,7 @@
 +		if (s->zcopy && src != 0 && bpe == 4 && w == (int32_t)fLogicalW && h == (int32_t)fLogicalH) {
 +			IOByteCount zlen = 0;
 +			addr64_t zpa = s->memory->getPhysicalSegment(0, &zlen, kIOMemoryMapperNone);
-+			if (herolte_gpu_present_physical((uint64_t)zpa, (uint32_t)w, (uint32_t)h)) {
++			if (herolte_gpu_present_physical((uint64_t)zpa, (uint32_t)w, (uint32_t)h, s->bytesPerRow)) {
 +				copied += (uint64_t)fWidth * fHeight * 4;
 +				s->release();
 +				continue;
@@ -105,21 +106,28 @@
  int herolte_gpu_present_slot(uint32_t id, uint64_t first_pa);
  int herolte_gpu_present_map(uint32_t id, const uint64_t *pages, unsigned n);
  bool herolte_gpu_present_draw(int s, uint32_t off, uint32_t stride, uint32_t w, uint32_t h);
-+bool herolte_gpu_present_physical(uint64_t pa, uint32_t w, uint32_t h);
++bool herolte_gpu_present_physical(uint64_t pa, uint32_t w, uint32_t h, uint32_t stride);
  bool herolte_fb_two_buffers(void);
  void herolte_fb_primary(void);
  /* User-space GPU jobs, for iokit/Kernel/arm/HeroGPU.cpp. */
-@@ -2139,6 +2140,19 @@
+@@ -2139,6 +2140,26 @@
  		}
  	}
  	return ok;
 +}
 +
 +bool
-+herolte_gpu_present_physical(uint64_t pa, uint32_t w, uint32_t h)
++herolte_gpu_present_physical(uint64_t pa, uint32_t w, uint32_t h, uint32_t stride)
 +{
++	static uint32_t zstride_px;
++	uint32_t want = stride / 4;
++
 +	if (hfb_state != 1 || hvg_state != 1 || w != hvg_w || h != hvg_h) {
 +		return false;
++	}
++	if (want != zstride_px) {
++		hg_wr(hvg_vgr, 0x10, want | (h << 16));
++		zstride_px = want;
 +	}
 +	if (hg_rd(hfb_idma, 0xb74) != (uint32_t)pa) {
 +		hg_wr(hfb_idma, 0x74, (uint32_t)pa);
