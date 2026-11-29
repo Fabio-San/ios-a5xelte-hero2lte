@@ -293,6 +293,31 @@ hold, but the numbers refer to that canvas.
    the GLES bridge entirely and structurally avoids `gl_LastFragData`
    workarounds.
 
+### Noise investigation — closed negative results (2026-11-29)
+
+The status-bar noise survives every targeted attempt. Verified from the logs:
+
+- `glkeepdiscard=1` (no-op on `glInvalidateFramebuffer`/`glDiscardFramebufferEXT`):
+  the slot-call census shows CoreAnimation **never calls** those functions.
+- `glzero_empty=1`: 8+ empty textures (including a 720×1280 one) were zeroed;
+  no visual change.
+- `bzero` of FB/FB2 and of the default surface `0xa0000000`: fixed an orange
+  clock artifact, not the noise.
+- `glpreserve2=1` (per-display-buffer preservation in `eagl.c`): log confirms
+  `saving target texture ... 720x1280` twice, no visual change.
+- Pixel dumps are unreliable here: with zcopy, CoreAnimation draws into
+  physical FB/FB2, and the dump caches/kernel mappings gave either zeros
+  (initial frames) or kernel code/strings. No trustworthy pixel evidence.
+
+The remaining visible symptoms are therefore most likely **not** in the
+CoreAnimation GL path. Next suspects, in order: DECON/VGR0 scanout and the
+early-frame/G1 path (also responsible for the repeated small Apple logos),
+then the intermittent QuartzCore SIGSEGV (symbols redacted, all frames in
+Apple's QuartzCore, not patchable directly).
+
+Those fixes are kept behind boot args (`sweetfb_nosleep`, `sweetfb_earlyscale`),
+so they are reversible; the diagnostic dump patches were removed.
+
 ### Low value now
 - UFS multi-queue: the 0399 profiling shows no sleeps and no queue contention.
 - IRQ-driven wait in `hg_run` (Step 3 of the original batching plan): the
