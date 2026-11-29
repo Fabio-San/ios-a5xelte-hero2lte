@@ -230,6 +230,8 @@ struct image {
 	bool invert, drawn;
 	bool shared;                    /* the texture is the surface's memory: nothing to copy */
 	GLuint mirror;                  /* a texture that is the surface's memory, which the GPU copies the frame into (blit_targets) */
+	GLuint preserve;                /* 0426: this target's own previous complete frame (per swap buffer, not one shared) */
+	GLsizei preserve_w, preserve_h; /* ... and the size it was made at, to remake it if the target is resized */
 	bool wrapped;                   /* the surface is memory of somebody's with a surface made around it */
 	bool alpha_first;               /* its pixels are opacity, blue, green, red in memory: see my_attachImage() */
 	bool deep;                      /* (Galaxy S7 port) a 'b3a8' surface drawn into: see deep_to_bgra() */
@@ -360,6 +362,7 @@ static unsigned snaps_done;
 static int sb_clear;     /* 0387: glsbcbar=1 clears the status-bar band at frame start */
 static int dumped_mua;
 static int keep_discard;   /* 0425: glkeepdiscard=1 keeps tiles of IOSurface targets */
+static int preserve2;    /* 0426: glpreserve2=1 keeps each display buffer's OWN previous full frame (one per target) */
 
 /* 0383: true when this draw belongs to CoreAnimation's backdrop-blur chain. */
 static bool
@@ -606,6 +609,9 @@ image_new(struct eagl *e, GLuint texture, IOSurfaceRef surface)
 		if (image->mirror != 0) {
 			glDeleteTextures(1, &image->mirror);
 		}
+		if (image->preserve != 0) {
+			glDeleteTextures(1, &image->preserve);
+		}
 		CFRelease(image->surface);
 	}
 	memset(image, 0, sizeof(*image));
@@ -622,6 +628,9 @@ image_forget(struct eagl *e, GLuint texture)
 	if (image != NULL) {
 		if (image->mirror != 0) {
 			glDeleteTextures(1, &image->mirror);
+		}
+		if (image->preserve != 0) {
+			glDeleteTextures(1, &image->preserve);
 		}
 		CFRelease(image->surface);
 		*image = e->images[--e->image_count];
@@ -968,6 +977,30 @@ surface_to_texture(struct eagl *e, struct image *image)
 	e->upload_bytes += row * (size_t)image->height;
 }
 
+/* Copy one texture into another through our own framebuffers, leaving the caller's bindings as they were. */
+static void
+blit_textures(struct eagl *e, GLuint from, GLuint to, GLsizei width, GLsizei height, bool flip)
+{
+	GLint read = 0, draw = 0;
+
+	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+	if (e->reader == 0) {
+		glGenFramebuffers(1, &e->reader);
+	}
+	if (e->writer == 0) {
+		glGenFramebuffers(1, &e->writer);
+	}
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, e->reader);
+	glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, from, 0);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, e->writer);
+	glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, to, 0);
+	glBlitFramebuffer(0, 0, width, height, 0, flip ? height : 0, width, flip ? 0 : height, GL_COLOR_BUFFER_BIT,
+	    GL_NEAREST);
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
+}
+
 /* What has been drawn into a texture, into its IOSurface, unless it is there (frame_end() waits for it). */
 static void
 target_to_surface(struct eagl *e, struct image *image)
@@ -978,25 +1011,8 @@ target_to_surface(struct eagl *e, struct image *image)
 
 	image->drawn = false;
 	if (image->mirror != 0) {
-		GLint read = 0, draw = 0;
-
 		/* the frame into the surface's memory, by the GPU (blit_targets); upside down if it is drawn so */
-		glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
-		glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
-		if (e->reader == 0) {
-			glGenFramebuffers(1, &e->reader);
-		}
-		if (e->writer == 0) {
-			glGenFramebuffers(1, &e->writer);
-		}
-		glBindFramebuffer(GL_READ_FRAMEBUFFER, e->reader);
-		glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->texture, 0);
-		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, e->writer);
-		glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->mirror, 0);
-		glBlitFramebuffer(0, 0, image->width, image->height, 0, image->invert ? image->height : 0, image->width,
-		    image->invert ? 0 : image->height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-		glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
-		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
+		blit_textures(e, image->texture, image->mirror, image->width, image->height, image->invert);
 		if (IOSurfaceLock(surface, 0, NULL) == 0) {
 			IOSurfaceUnlock(surface, 0, NULL);
 		}
@@ -1045,6 +1061,72 @@ target_to_surface(struct eagl *e, struct image *image)
 		IOSurfaceUnlock(surface, 0, NULL);
 	}
 	glBindFramebuffer(GL_FRAMEBUFFER, e->framebuffer);
+}
+
+/*
+ * 0426 (glpreserve2). CoreAnimation paints only the rectangles that changed, so a band it never
+ * repaints (the status bar) keeps whatever was put into the target when the texture was first
+ * made -- in one of the two rotating buffers that is the bootloader's residue in FB2. The failed
+ * glpreserve kept ONE such frame for both buffers and so fed each buffer the other's stale frame.
+ * Here every display target keeps its own previous complete frame, and gets it back at the start
+ * of its next frame: the redraws then land on a full picture of that same buffer.
+ */
+static bool
+preserve_eligible(struct image *image)
+{
+	return image->target && image->texture != 0 && image->width >= 720 && image->height >= 1280 &&
+	       (image->mirror != 0 || image->shared);
+}
+
+static void
+preserve_make(struct eagl *e, struct image *image)
+{
+	GLint bound = 0;
+
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+	glGenTextures(1, &image->preserve);
+	glBindTexture(GL_TEXTURE_2D, image->preserve);
+	glTexParameteri(GL_TEXTURE_2D, 0x2801, GL_NEAREST);   /* GL_TEXTURE_MIN_FILTER */
+	glTexParameteri(GL_TEXTURE_2D, 0x2800, GL_NEAREST);   /* GL_TEXTURE_MAG_FILTER */
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_BGRA, image->width, image->height, 0, GL_BGRA, GL_UNSIGNED_BYTE, NULL);
+	glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
+	image->preserve_w = image->width;
+	image->preserve_h = image->height;
+}
+
+/* frame_end: this buffer's whole frame, before target_to_surface() clears image->drawn. */
+static void
+preserve_save(struct eagl *e, struct image *image)
+{
+	static int said;
+
+	if (!preserve2 || !image->drawn || !preserve_eligible(image)) {
+		return;
+	}
+	if (image->preserve == 0 || image->preserve_w != image->width || image->preserve_h != image->height) {
+		if (image->preserve != 0) {
+			glDeleteTextures(1, &image->preserve);
+			image->preserve = 0;
+		}
+		preserve_make(e, image);
+	}
+	blit_textures(e, image->texture, image->preserve, image->width, image->height, false);
+	if (!said) {
+		said = 1;
+		say("hakios-gl: 0426 glpreserve2=1: saving target texture %u (surface %u) %dx%d\n", image->texture,
+		    IOSurfaceGetID(image->surface), image->width, image->height);
+	}
+}
+
+/* frame_begin: start this buffer from its own last complete frame; CoreAnimation paints over the dirty parts. */
+static void
+preserve_restore(struct eagl *e, struct image *image)
+{
+	if (!preserve2 || image->preserve == 0 || !preserve_eligible(image) ||
+	    image->preserve_w != image->width || image->preserve_h != image->height) {
+		return;
+	}
+	blit_textures(e, image->preserve, image->texture, image->width, image->height, false);
 }
 
 /*
@@ -1212,6 +1294,12 @@ frame_begin(struct eagl *e)
 	}
 	e->in_frame = true;
 	e->began = now_us();
+	if (preserve2) {
+		/* 0426: each buffer starts from its own last complete frame, before the first draw of this one */
+		for (unsigned i = 0; i < e->image_count; i++) {
+			preserve_restore(e, &e->images[i]);
+		}
+	}
 	/* 0387: clear the TOP 120 rows of the display picture: CoreAnimation's
 	 * status-bar draws are near the top of the logical framebuffer (the
 	 * y 71..85 of SB_DRAW is in the flipped vertex space). Off by default. */
@@ -1309,6 +1397,13 @@ frame_end(struct eagl *e, bool finished)
 		if (!wait_told) {
 			wait_told = 1;
 			say("hakios-gl: 0392 wait_for_frames=%u sync_frames=%u\n", wait_for_frames, sync_frames);
+		}
+	}
+	if (preserve2) {
+		/* 0426: save each drawn display target's complete frame to ITS OWN copy, before
+		 * target_to_surface() clears image->drawn and writes the surface. */
+		for (unsigned i = 0; i < e->image_count; i++) {
+			preserve_save(e, &e->images[i]);
 		}
 	}
 	for (unsigned i = 0; i < e->image_count; i++) {
@@ -4877,6 +4972,10 @@ install(void)
 			zero_empty = strstr(arguments, "glzero_empty=1") != NULL;
 		keep_discard = strstr(arguments, "glkeepdiscard=1") != NULL;
 			sb_clear = strstr(arguments, "glsbcbar=1") != NULL;
+			preserve2 = strstr(arguments, "glpreserve2=1") != NULL;
+			if (preserve2) {
+				say("hakios-gl: 0426 glpreserve2=1: per-display-buffer frame preservation active\n");
+			}
 			{
 				const char *a = strstr(arguments, "glsnap=");
 

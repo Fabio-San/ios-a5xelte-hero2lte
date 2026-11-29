@@ -1,0 +1,63 @@
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -78,6 +78,7 @@
+ static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
+ static int           hero_zcopy;                /* 0500: herozcopy=1 */
+ static uint32_t      hero_zslot;
++static int           hero_earlyscale;           /* 0512: sweetfb_earlyscale=1 */
+ #define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
+ 
+ OSDefineMetaClassAndStructors(SweetSurface, OSObject);
+@@ -189,12 +190,21 @@
+ }
+ 
+ /* The table lock; the framebuffer may publish a surface before the root starts. */
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++extern "C" bool herolte_gpu_vgr0_active(void);    /* 0512 */
++#endif
++
+ static void
+ sweet_surface_init_lock(void)
+ {
+ 	if (!hero_zcopy) {
+ 		PE_parse_boot_argn("herozcopy", &hero_zcopy, sizeof(hero_zcopy));
+ 	}
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++	if (!hero_earlyscale) {
++		PE_parse_boot_argn("sweetfb_earlyscale", &hero_earlyscale, sizeof(hero_earlyscale));
++	}
++#endif
+ 	if (sweet_surface_lock == NULL) {
+ 		IOLock *lock = IOLockAlloc();
+ 		if (!OSCompareAndSwapPtr(NULL, lock, &sweet_surface_lock)) {
+@@ -743,7 +753,11 @@
+ 	s->parentID = args->scalarInputCount > 0 ? (uint32_t)args->scalarInput[0] : 0;
+ 	ret = sweet_surface_layout(s, props);
+ #if defined(ARM64_BOARD_CONFIG_HEROLTE)
+-	if (ret == kIOReturnSuccess && hero_zcopy && s->width == 720 && s->height == 1280 &&
++	/* 0512: sweetfb_earlyscale keeps early frames out of FB/FB2 until VGR0 reads them at 720x1280.
++	 * Under G1 the panel scans those pixels as 1440x2560, repeating the boot logo across the line;
++	 * falling through sends them to the scaled presentation path (gpuPresent or scaledCopy) instead. */
++	if (ret == kIOReturnSuccess && hero_zcopy && (!hero_earlyscale || herolte_gpu_vgr0_active()) &&
++	    s->width == 720 && s->height == 1280 &&
+ 	    s->bytesPerRow == 3072 && s->pixelFormat == 'BGRA' && s->planeCount == 0) {
+ 		uint64_t zpa = (hero_zslot++ & 1) ? 0x91000000ULL : 0xe2a00000ULL;
+ 		IOMemoryDescriptor *over = IOMemoryDescriptor::withPhysicalAddress(zpa, s->allocSize, kIODirectionInOut);
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -1848,6 +1848,15 @@
+ herolte_fb_two_buffers(void)
+ {
+ 	return hfb_state == 1;
++}
++
++/* 0512: true once window 0 reads the small frame through VGR0. Until then a
++ * zcopy surface points at FB/FB2, which G1 scans as 1440x2560: the 720-wide
++ * boot logo would appear as a line of small repeated logos. */
++bool
++herolte_gpu_vgr0_active(void)
++{
++	return hvg_state == 1;
+ }
+ 
+ /*

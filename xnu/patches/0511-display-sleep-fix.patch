@@ -1,0 +1,22 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1301,6 +1301,19 @@
+ 	case kSweetFBRequestPowerChange:
+ 		if (args->scalarInputCount >= 1) {
+ 			bool off = args->scalarInput[0] == 0;
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++			/* (0511) backboardd asks for display off early in the iOS boot.
++			 * The fade calls herolte_fb_primary() -> hvg_leave(), which takes
++			 * window 0 off VGR0 back to G1/FB while VGR0 held the only good
++			 * frame: the panel goes black with a stray boot animation. With
++			 * sweetfb_nosleep=1 (default off) ignore the request so the panel
++			 * never leaves VGR0; sleep stays unchanged without the boot arg. */
++			int nosleep = 0;
++			if (off && PE_parse_boot_argn("sweetfb_nosleep", &nosleep, sizeof(nosleep)) && nosleep) {
++				IOLog("SWEET FB: display-off request ignored (sweetfb_nosleep)\n");
++				break;
++			}
++#endif
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE)
+ 			int keep_on = 0;
+ 			if (off && PE_parse_boot_argn("a5fb_keep_on", &keep_on, sizeof(keep_on)) && keep_on) {
